@@ -20,6 +20,7 @@ mod dp_recovery;
 mod dp_step_builder;
 mod dp_tiering;
 mod gathering;
+mod inflight_prefix;
 mod lane;
 mod loop_guard;
 mod pd_handoff;
@@ -93,6 +94,8 @@ pub(super) struct WaitingRequest {
     pub(super) bypassed_by_long: bool,
     /// Preserves already-generated tokens across KV OOM preemption so `max_tokens` stays exact.
     pub(super) preempted_generated_tokens: Vec<i32>,
+    /// Target shared-prefix block count when coalesced onto an independent in-flight leader.
+    pub(super) prefix_share_target_blocks: Option<usize>,
 }
 
 /// Pre-packed CSR unique-token history built ONCE on the coordinator for GPU penalties
@@ -320,6 +323,7 @@ pub struct ContinuousScheduler {
     short_prompt_chunking: Option<ShortPromptChunking>,
     pub(super) max_context: usize,
     pub(super) allow_prefix_reuse: bool,
+    pub(super) inflight_prefix_share: bool,
     pub(super) disable_local_prefill_prefix_reuse: bool,
     pub(super) allow_jump_forward: bool,
     pub(super) mtp_steps: usize,
@@ -405,6 +409,7 @@ impl ContinuousScheduler {
             short_prompt_chunking: None,
             max_context,
             allow_prefix_reuse,
+            inflight_prefix_share: true,
             disable_local_prefill_prefix_reuse: false,
             allow_jump_forward: true,
             mtp_steps,
@@ -500,6 +505,7 @@ impl ContinuousScheduler {
             HybridCheckpointLevelKind::Chunked => HybridCheckpointLevel::Chunked,
         };
         self.short_prompt_chunking = cfg.short_prompt_chunking;
+        self.inflight_prefix_share = cfg.inflight_prefix_share;
         self.policy.set_interactive_pp(cfg.interactive_pp);
         self = self
             .with_radix_eviction_policy(evict)
@@ -917,7 +923,7 @@ impl ContinuousScheduler {
     // Request Enqueue, Validation, Admission, Cancellation & Temp Embeddings
     // =========================================================================
 
-    pub fn enqueue(&mut self, req: GenerateRequest) {
+    pub fn enqueue(&mut self, mut req: GenerateRequest) {
         let prompt_len = req.prompt_tokens.len();
         let exceeds_context = if req.sampling.max_tokens == 0 {
             prompt_len > self.max_context
@@ -970,6 +976,12 @@ impl ContinuousScheduler {
             });
             return;
         }
+        let mut prefix_share_target_blocks = None;
+        if let Some((leader_id, target_blocks)) = self.find_inflight_prefix_leader(&req) {
+            req.prefix_leader_id = Some(leader_id);
+            prefix_share_target_blocks = Some(target_blocks);
+            self.schedule_inflight_leader_fork_checkpoint(leader_id, target_blocks);
+        }
         let cycle = self.enqueue_seq;
         self.enqueue_seq += 1;
         self.waiting.push_back(WaitingRequest {
@@ -979,6 +991,7 @@ impl ContinuousScheduler {
             wait_steps: 0,
             bypassed_by_long: false,
             preempted_generated_tokens: Vec::new(),
+            prefix_share_target_blocks,
         });
     }
 
@@ -1038,12 +1051,18 @@ impl ContinuousScheduler {
         let Some(leader_id) = w.req.prefix_leader_id else {
             return false;
         };
+        if Self::inflight_follower_timed_out(w) {
+            return false;
+        }
         let bs = self.kv_pool.block_size();
         let prompt_len = w.req.prompt_tokens.len();
         if !self.allow_prefix_reuse || bs == 0 || prompt_len <= bs {
             return false;
         }
-        let replay_blocks = (prompt_len - 1) / bs;
+        let replay_blocks = w
+            .prefix_share_target_blocks
+            .unwrap_or((prompt_len - 1) / bs)
+            .min((prompt_len - 1) / bs);
         let replay_end = replay_blocks * bs;
 
         let resident = self.peek_resident_hashes(
@@ -1071,29 +1090,6 @@ impl ContinuousScheduler {
             .jobs
             .iter()
             .any(|job| job.req.id == leader_id && job.computed_tokens < replay_end)
-    }
-
-    /// Promotes the first surviving sibling when a co-prefill leader exits or cancels.
-    pub(super) fn promote_prefix_leader_followers(&mut self, removed_id: u64) {
-        let mut new_leader_id: Option<u64> = None;
-        for w in &mut self.waiting {
-            if w.req.prefix_leader_id != Some(removed_id) {
-                continue;
-            }
-            if w.req.cancel.is_cancelled() || w.req.tx.is_closed() {
-                w.req.prefix_leader_id = None;
-                continue;
-            }
-            match new_leader_id {
-                None => {
-                    new_leader_id = Some(w.req.id);
-                    w.req.prefix_leader_id = None;
-                }
-                Some(nl) => {
-                    w.req.prefix_leader_id = Some(nl);
-                }
-            }
-        }
     }
 
     pub(super) fn admit_waiting(&mut self) {
@@ -1191,12 +1187,13 @@ impl ContinuousScheduler {
             }
 
             let WaitingRequest {
-                req,
+                mut req,
                 enqueued_at_cycle,
                 enqueued_at,
                 wait_steps,
                 bypassed_by_long,
                 preempted_generated_tokens,
+                prefix_share_target_blocks: _,
             } = entry;
             let seq_id = req.id;
             let is_readmit = self.detok_states.contains_key(&seq_id);
@@ -1231,6 +1228,7 @@ impl ContinuousScheduler {
                 if !is_readmit {
                     self.rollback_prefix_lookup_stats(plan.cached_tokens, req.prompt_tokens.len());
                 }
+                req.prefix_leader_id = None;
                 self.waiting.push_front(WaitingRequest {
                     req,
                     enqueued_at_cycle,
@@ -1238,6 +1236,7 @@ impl ContinuousScheduler {
                     wait_steps,
                     bypassed_by_long,
                     preempted_generated_tokens,
+                    prefix_share_target_blocks: None,
                 });
                 break;
             };

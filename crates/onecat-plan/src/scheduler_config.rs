@@ -212,6 +212,11 @@ pub struct SchedulerPolicyConfig {
     /// wait (`--no-gather-prompts` turns it off). Without a pipeline only.
     #[serde(default = "default_gather_prompts")]
     pub gather_prompts: bool,
+    /// Coalesce concurrent independent requests sharing a long uncached prefix onto an in-flight
+    /// leader so followers reuse the leader's KV (and hybrid fork checkpoint) instead of
+    /// duplicating prefill.
+    #[serde(default = "default_inflight_prefix_share")]
+    pub inflight_prefix_share: bool,
 }
 
 /// Largest accepted `decode_yield_rounds`: beyond it a long prompt waits for whole answers.
@@ -240,6 +245,10 @@ fn default_gather_prompts() -> bool {
     true
 }
 
+fn default_inflight_prefix_share() -> bool {
+    true
+}
+
 impl Default for SchedulerPolicyConfig {
     fn default() -> Self {
         Self {
@@ -259,6 +268,7 @@ impl Default for SchedulerPolicyConfig {
             decode_yield_rounds: None,
             prefill_burst_chunks: None,
             gather_prompts: true,
+            inflight_prefix_share: true,
             topology: TopologyConfig::default(),
         }
     }
