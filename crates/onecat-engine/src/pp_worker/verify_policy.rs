@@ -95,6 +95,18 @@ impl SpecRuntime {
             + 1
     }
 
+    /// Returns the tree verify length (`tree_k`) when `batch` is within the profile's tree
+    /// verify range, otherwise falls back to the linear `verify_k_for(batch)`.
+    pub(super) fn verify_k_or_tree_for(&self, batch: usize) -> usize {
+        if let Some(tree_k) = self.profile.tree_verify_k()
+            && batch >= 1
+            && batch <= self.profile.tree_verify_max_batch()
+        {
+            return tree_k;
+        }
+        self.verify_k_for(batch)
+    }
+
     /// Folds a finished verify micro-batch of a decode step into the width policy.
     pub(super) fn observe_micro_batch(
         &mut self,
